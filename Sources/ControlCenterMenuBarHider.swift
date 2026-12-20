@@ -91,7 +91,7 @@ final class ControlCenterMenuBarHider {
         verifyTimer?.invalidate()
         verifyTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.ensureHidden(forceRestart: false)
+                self?.ensureHidden(periodic: true)
             }
         }
     }
@@ -203,7 +203,7 @@ final class ControlCenterMenuBarHider {
         iconExpectedUntil = Date().addingTimeInterval(15)
     }
 
-    func ensureHidden(forceRestart: Bool = false) {
+    func ensureHidden(forceRestart: Bool = false, periodic: Bool = false) {
         guard isRunning || forceRestart else { return }
 
         ProtectionOverrideManager.applyInBackground()
@@ -233,11 +233,11 @@ final class ControlCenterMenuBarHider {
         let mayEscalate = !forceRestart
             && Self.automaticRestartsRemaining > 0
             && consecutiveFlipFailures >= Self.flipsBeforeRestart
-            && AXIsProcessTrusted()
+            && trusted
             && canRestart
         // While the icon is (or was just) showing, look on every check, even during a long wait,
         // so a hide is noticed and the episode closes even if Disbar isn't attempting anything.
-        let watchIcon = !forceRestart && AXIsProcessTrusted() && Self.episodeActive
+        let watchIcon = !forceRestart && trusted && Self.episodeActive
         let startedSession = session
 
         workQueue.async { [weak self] in
@@ -280,7 +280,7 @@ final class ControlCenterMenuBarHider {
                     if canRestart && (requested || (!trusted && result.changed)) {
                         self.requestRestart(manual: forceRestart)
                     } else if !forceRestart {
-                        self.removeIconIfVisible(manual: false)
+                        self.removeIconIfVisible(manual: false, idleCheck: periodic && !result.changed && !watchIcon)
                     }
                 case .failed(let message), .unsupported(let message):
                     self.isApplied = false
@@ -448,7 +448,7 @@ final class ControlCenterMenuBarHider {
     }
 
     /// Flip the live allowlist only after repeated AX hits on the target icon.
-    private func removeIconIfVisible(manual: Bool) {
+    private func removeIconIfVisible(manual: Bool, idleCheck: Bool = false) {
         guard isRunning || manual, hidesIcon else { return }
         guard AXIsProcessTrusted() else { return }
         guard !isFlipping else { return }
@@ -477,6 +477,7 @@ final class ControlCenterMenuBarHider {
         // Keep watching for it, but shorten the first flip only. Failed attempts retain normal pacing.
         let signals = waking && consecutiveFlipFailures == 0 ? logWatcher?.signals : nil
         let wake = iconExpectedUntil.addingTimeInterval(-15)
+        let allowEarlyExit = idleCheck && !manual && !waking && !inLaunchWindow && !restartPending
         let normalSettle = inLaunchWindow ? loginSettleDelay : iconSettleDelay
         let settle = manual ? 0 : (waking ? 0.3 : normalSettle)
 
@@ -489,8 +490,11 @@ final class ControlCenterMenuBarHider {
             var count = 0
             var firstSeen: Date?
             let deadline = Date().addingTimeInterval(waking ? 4 : (manual ? 6 : 1) + settle)
+            var firstSample = true
             while Date() < deadline {
                 lastState = Self.iconState()
+                if lastState.canStopPolling(idle: allowEarlyExit, firstSample: firstSample) { break }
+                firstSample = false
                 if case .unavailable = lastState { Self.interruptAbsence() }
                 if case .visible(let f) = lastState {
                     if signals?.registered(since: wake) == true {
@@ -576,6 +580,10 @@ final class ControlCenterMenuBarHider {
 
     private enum IconState {
         case unavailable, hidden, visible(CGRect)
+
+        func canStopPolling(idle: Bool, firstSample: Bool) -> Bool {
+            idle && firstSample && visible == false
+        }
 
         var visible: Bool? {
             switch self {
