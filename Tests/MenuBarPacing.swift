@@ -170,10 +170,19 @@ extension ControlCenterMenuBarHider {
         suite.set(["original"], forKey: "APIUsageLiveActivityHiddenClients")
         suite.synchronize()
         precondition(M.persistedHiddenClients() == ["original"])
+        func checkIdlePass() async {
+            let before = M.defaultsLaunches.withLock { $0 }
+            M.applyInBackground()
+            await withCheckedContinuation { c in M.afterPendingWrites { c.resume() } }
+            let launches = M.defaultsLaunches.withLock { $0 } - before
+            precondition(launches == 1, "Idle \(M.mode) should need only one defaults export")
+        }
+
         let me = Bundle.main.bundleIdentifier.map { [$0] } ?? []
         M.applyInBackground()
         _ = await withCheckedContinuation { c in M.loadDetectedClients { c.resume(returning: $0) } }
         precondition(M.persistedHiddenClients() == ["original", "active"] + me)
+        await checkIdlePass()
         await withCheckedContinuation { c in M.setModeInBackground(.shown) { _ in c.resume() } }
         M.applyInBackground()
         await withCheckedContinuation { c in M.loadDetectedClients { _ in c.resume() } }
@@ -204,6 +213,7 @@ extension ControlCenterMenuBarHider {
         await withCheckedContinuation { c in M.loadDetectedClients { _ in c.resume() } }
         precondition(M.persistedHiddenClients()?.contains("second") == true)
         precondition(M.persistedHiddenClients()?.contains("active") == false)
+        await checkIdlePass()
         print("PASS: Selected Apps keeps per-app choices and hides new apps only when asked")
 
         let ok = await M.restore()

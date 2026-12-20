@@ -17,6 +17,7 @@ struct DetectedClient: Identifiable, Hashable, Sendable {
 
 enum ProtectionOverrideManager {
     #if DISBAR_TEST
+    static let defaultsLaunches = OSAllocatedUnfairLock(initialState: 0)
     private static let universalAccessDomainName = "org.disbar.fixture.\(getpid())"
     #else
     private static let universalAccessDomainName = "com.apple.universalaccess"
@@ -102,6 +103,9 @@ enum ProtectionOverrideManager {
 
     @discardableResult
     private static func runDefaults(_ arguments: [String]) -> Data? {
+        #if DISBAR_TEST
+        defaultsLaunches.withLock { $0 += 1 }
+        #endif
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
         proc.arguments = arguments
@@ -342,10 +346,16 @@ enum ProtectionOverrideManager {
     private static func hideNewClients() {
         let defaults = UserDefaults.standard
         let known = Set(defaults.stringArray(forKey: knownKey) ?? [])
-        let ids = detectedClients().map(\.id)
+        let domain = persistedDomain()
+        let ids = detectedClients(saved: domain).map(\.id)
         let newApps = ids.filter { !known.contains($0) && defaults.bool(forKey: hideNewAppsKey) }
         let me = Bundle.main.bundleIdentifier.map { [$0] } ?? []
-        setClients(newApps + me, hidden: true)
+        let targets = newApps + me
+        if alreadyHidden(targets, in: domain) {
+            rememberKnown(ids)
+            return
+        }
+        setClients(targets, hidden: true)
         // A new app counts as seen only once its hide is saved, so a failed write is retried.
         let saved = Set(persistedHiddenClients() ?? [])
         rememberKnown(ids.filter { !newApps.contains($0) || saved.contains($0) })
@@ -401,7 +411,8 @@ enum ProtectionOverrideManager {
     }
 
     private static func setAllDetected(_ hidden: Bool, includingSelf: Bool) {
-        var ids = detectedClients().map(\.id)
+        let domain = persistedDomain()
+        var ids = detectedClients(saved: domain).map(\.id)
         rememberKnown(ids)
         if includingSelf, let bid = Bundle.main.bundleIdentifier, !ids.contains(bid) {
             ids.append(bid)
@@ -414,7 +425,13 @@ enum ProtectionOverrideManager {
                 ids.append(id)
             }
         }
+        if hidden && alreadyHidden(ids, in: domain) { return }
         setClients(ids, hidden: hidden)
+    }
+
+    private static func alreadyHidden(_ ids: [String], in domain: [String: Any]?) -> Bool {
+        guard let saved = hiddenClients(in: domain) else { return false }
+        return Set(saved).isSuperset(of: ids)
     }
 
     private static func setClients(_ ids: [String], hidden: Bool) {
