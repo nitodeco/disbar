@@ -17,7 +17,7 @@ struct DetectedClient: Identifiable, Hashable, Sendable {
 
 enum ProtectionOverrideManager {
     #if DISBAR_TEST
-    static let defaultsLaunches = OSAllocatedUnfairLock(initialState: 0)
+    static let testState = OSAllocatedUnfairLock(initialState: (allowed: true, checks: 0, launches: 0))
     private static let universalAccessDomainName = "org.disbar.fixture.\(getpid())"
     #else
     private static let universalAccessDomainName = "com.apple.universalaccess"
@@ -104,7 +104,7 @@ enum ProtectionOverrideManager {
     @discardableResult
     private static func runDefaults(_ arguments: [String]) -> Data? {
         #if DISBAR_TEST
-        defaultsLaunches.withLock { $0 += 1 }
+        testState.withLock { $0.launches += 1 }
         #endif
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
@@ -242,7 +242,10 @@ enum ProtectionOverrideManager {
     /// The writes need ~/Library/Preferences; without access macOS rejects them.
     private static var canWrite: Bool {
         #if DISBAR_TEST
-        true
+        testState.withLock { state in
+            state.checks += 1
+            return state.allowed
+        }
         #else
         FileAccess.preferencesWritable()
         #endif
@@ -260,7 +263,7 @@ enum ProtectionOverrideManager {
         guard !alreadyQueued else { return }
         queue.async {
             applyQueued.withLock { $0 = false }
-            guard !restoring.withLock({ $0 }), canWrite else { return }
+            guard !restoring.withLock({ $0 }) else { return }
             switch mode {
             case .allApps:
                 setAllDetected(true, includingSelf: true)
@@ -339,7 +342,8 @@ enum ProtectionOverrideManager {
         let defaults = UserDefaults.standard
         let known = Set(defaults.stringArray(forKey: knownKey) ?? [])
         let updated = known.union(ids)
-        if updated != known { defaults.set(Array(updated).sorted(), forKey: knownKey) }
+        guard updated != known, canWrite else { return }
+        defaults.set(Array(updated).sorted(), forKey: knownKey)
     }
 
     /// Selected Apps: apps seen for the first time follow "New apps". Disbar itself is always hidden.
@@ -355,6 +359,7 @@ enum ProtectionOverrideManager {
             rememberKnown(ids)
             return
         }
+        guard canWrite else { return }
         setClients(targets, hidden: true)
         // A new app counts as seen only once its hide is saved, so a failed write is retried.
         let saved = Set(persistedHiddenClients() ?? [])
@@ -426,6 +431,7 @@ enum ProtectionOverrideManager {
             }
         }
         if hidden && alreadyHidden(ids, in: domain) { return }
+        guard canWrite else { return }
         setClients(ids, hidden: hidden)
     }
 

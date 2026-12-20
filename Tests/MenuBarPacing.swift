@@ -176,15 +176,26 @@ extension ControlCenterMenuBarHider {
         suite.set(["original"], forKey: "APIUsageLiveActivityHiddenClients")
         suite.synchronize()
         precondition(M.persistedHiddenClients() == ["original"])
-        func checkIdlePass() async {
-            let before = M.defaultsLaunches.withLock { $0 }
+
+        func applyWithoutAccess() async {
+            M.testState.withLock { $0.allowed = false }
             M.applyInBackground()
             await withCheckedContinuation { c in M.afterPendingWrites { c.resume() } }
-            let launches = M.defaultsLaunches.withLock { $0 } - before
-            precondition(launches == 1, "Idle \(M.mode) should need only one defaults export")
+            M.testState.withLock { $0.allowed = true }
+        }
+
+        func checkIdlePass() async {
+            let before = M.testState.withLock { $0 }
+            M.applyInBackground()
+            await withCheckedContinuation { c in M.afterPendingWrites { c.resume() } }
+            let after = M.testState.withLock { $0 }
+            precondition(after.checks == before.checks, "Idle checks must not probe write access")
+            precondition(after.launches == before.launches + 1, "Idle \(M.mode) should need only one defaults export")
         }
 
         let me = Bundle.main.bundleIdentifier.map { [$0] } ?? []
+        await applyWithoutAccess()
+        precondition(M.persistedHiddenClients() == ["original"])
         M.applyInBackground()
         _ = await withCheckedContinuation { c in M.loadDetectedClients { c.resume(returning: $0) } }
         precondition(M.persistedHiddenClients() == ["original", "active"] + me)
@@ -192,6 +203,7 @@ extension ControlCenterMenuBarHider {
         await withCheckedContinuation { c in M.setModeInBackground(.shown) { _ in c.resume() } }
         M.applyInBackground()
         await withCheckedContinuation { c in M.loadDetectedClients { _ in c.resume() } }
+        await checkIdlePass()
         // Shown undoes only Disbar's hides: "original" was hidden before Disbar, so it stays hidden.
         precondition(M.persistedHiddenClients() == ["original"])
         // Hide again: clients hidden before Show was turned on come back, not just active ones.
@@ -209,17 +221,23 @@ extension ControlCenterMenuBarHider {
         await withCheckedContinuation { c in M.setModeInBackground(.selectedApps) { _ in c.resume() } }
         await withCheckedContinuation { c in M.setHiddenInBackground(false, forClients: ["active"]) { _ in c.resume() } }
         addClient("newcomer")
+        await applyWithoutAccess()
+        precondition(defaults.stringArray(forKey: "knownLiveActivityClients")?.contains("newcomer") == false)
         M.applyInBackground()
         await withCheckedContinuation { c in M.loadDetectedClients { _ in c.resume() } }
         precondition(M.persistedHiddenClients()?.contains("active") == false)
         precondition(M.persistedHiddenClients()?.contains("newcomer") == false)
+        precondition(defaults.stringArray(forKey: "knownLiveActivityClients")?.contains("newcomer") == true)
         defaults.set(true, forKey: M.hideNewAppsKey)
         addClient("second")
+        await applyWithoutAccess()
+        precondition(M.persistedHiddenClients()?.contains("second") == false)
         M.applyInBackground()
         await withCheckedContinuation { c in M.loadDetectedClients { _ in c.resume() } }
         precondition(M.persistedHiddenClients()?.contains("second") == true)
         precondition(M.persistedHiddenClients()?.contains("active") == false)
         await checkIdlePass()
+        print("PASS: idle checks skip access probes and denied changes retry when access returns")
         print("PASS: Selected Apps keeps per-app choices and hides new apps only when asked")
 
         let ok = await M.restore()
